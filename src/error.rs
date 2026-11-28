@@ -30,24 +30,24 @@ pub enum ApiError {
 impl ApiError {
     pub fn status(&self) -> StatusCode {
         match self {
-            ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
-            ApiError::Gateway(_) => StatusCode::UNAUTHORIZED,
-            ApiError::Upstream { status, .. } => {
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Gateway(_) => StatusCode::UNAUTHORIZED,
+            Self::Upstream { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
             }
-            ApiError::Transport(_) | ApiError::Decode(_) => StatusCode::BAD_GATEWAY,
+            Self::Transport(_) | Self::Decode(_) => StatusCode::BAD_GATEWAY,
         }
     }
 
     pub fn kind(&self) -> &'static str {
         match self {
-            ApiError::BadRequest(_) => "bad_request",
-            ApiError::NotFound(_) => "not_found",
-            ApiError::Gateway(_) => "gateway_auth",
-            ApiError::Upstream { .. } => "upstream",
-            ApiError::Transport(_) => "transport",
-            ApiError::Decode(_) => "decode",
+            Self::BadRequest(_) => "bad_request",
+            Self::NotFound(_) => "not_found",
+            Self::Gateway(_) => "gateway_auth",
+            Self::Upstream { .. } => "upstream",
+            Self::Transport(_) => "transport",
+            Self::Decode(_) => "decode",
         }
     }
 }

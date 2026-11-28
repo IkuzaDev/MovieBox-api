@@ -18,9 +18,13 @@ pub type AppState = Arc<ApiClient>;
 
 pub const BFF: &str = "/wefeed-mobile-bff";
 
+const DEFAULT_HOST: &str = "api.inmoviebox.com";
+const SUBRIP: &str = "application/x-subrip; charset=utf-8";
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/egress", get(egress))
         .route("/api/tabs", get(tabs))
         .route("/api/home", get(home))
         .route("/api/search", get(search))
@@ -39,20 +43,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/movie/:id/stream", get(stream))
         .route("/api/movie/:id/download", get(download))
         .route("/api/collection/:id/episodes", get(collection_episodes))
-        .route(
-            "/api/proxy/stream",
-            get(crate::proxy::stream).head(crate::proxy::stream),
-        )
+        .route("/api/proxy/stream", get(crate::proxy::stream).head(crate::proxy::stream))
         .route("/api/proxy/subtitle", get(crate::proxy::subtitle))
-        .route(
-            "/api/stream/:id",
-            get(crate::proxy::play).head(crate::proxy::play),
-        )
+        .route("/api/stream/:id", get(crate::proxy::play).head(crate::proxy::play))
         .route("/api/stream/:id/url", get(crate::proxy::play_url))
-        .route("/api/egress", get(egress))
+        .route("/api/image", get(image_proxy))
         .route("/", get(crate::player::index))
         .route("/player/:id", get(crate::player::page))
-        .route("/api/image", get(image_proxy))
         .fallback(not_found)
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -63,7 +60,31 @@ async fn not_found() -> ApiError {
     ApiError::NotFound("no such route".into())
 }
 
-// ---------------------------------------------------------------- meta
+mod defaults {
+    pub fn one() -> i64 {
+        1
+    }
+
+    pub fn two() -> i64 {
+        2
+    }
+
+    pub fn twenty() -> i64 {
+        20
+    }
+
+    pub fn twenty_four() -> i64 {
+        24
+    }
+}
+
+use defaults::{one, twenty, twenty_four, two};
+
+#[derive(Deserialize)]
+struct VcQ {
+    #[serde(default)]
+    vc: Option<u32>,
+}
 
 async fn health(State(c): State<AppState>) -> Json<Value> {
     Json(json!({
@@ -108,14 +129,10 @@ async fn health(State(c): State<AppState>) -> Json<Value> {
     }))
 }
 
-// ---------------------------------------------------------------- feeds
-
 async fn egress(State(c): State<AppState>) -> Json<Value> {
     let (api, media) = c.egress_ips().await;
-    let agree = match (&api, &media) {
-        (Some(a), Some(m)) => a == m,
-        _ => false,
-    };
+    let agree = matches!((&api, &media), (Some(a), Some(m)) if a == m);
+
     Json(json!({
         "ok": true,
         "api_pool": api,
@@ -131,19 +148,8 @@ async fn egress(State(c): State<AppState>) -> Json<Value> {
 }
 
 async fn tabs(State(c): State<AppState>, Query(q): Query<VcQ>) -> ApiResult<Json<Value>> {
-    let v = c
-        .get_json_vc(&format!("{BFF}/subject-api/bottom-tab"), q.vc)
-        .await?;
-    Ok(Json(v))
-}
-
-/// `?vc=` selects a server-side config bucket. Only `version_code` inside
-/// `x-client-info` matters — `version_name` and the UA's version segment are
-/// ignored by the gateway.
-#[derive(Deserialize)]
-struct VcQ {
-    #[serde(default)]
-    vc: Option<u32>,
+    let path = format!("{BFF}/subject-api/bottom-tab");
+    Ok(Json(c.get_json_vc(&path, q.vc).await?))
 }
 
 #[derive(Deserialize)]
@@ -152,27 +158,23 @@ struct HomeQ {
     tab_id: i64,
     #[serde(default = "one")]
     page: i64,
-    #[serde(default = "d24")]
+    #[serde(default = "twenty_four")]
     page_size: i64,
     #[serde(default)]
     host: Option<String>,
-}
-fn one() -> i64 {
-    1
-}
-fn d24() -> i64 {
-    24
+    #[serde(default)]
+    vc: Option<u32>,
 }
 
-async fn home(State(c): State<AppState>, Query(q): Query<HomeQ>, Query(v): Query<VcQ>) -> ApiResult<Json<Value>> {
-    let host = q.host.unwrap_or_else(|| "api.inmoviebox.com".to_string());
+async fn home(State(c): State<AppState>, Query(q): Query<HomeQ>) -> ApiResult<Json<Value>> {
     let path = format!(
-        "{BFF}/tab-operating?host={host}&page={}&pageSize={}&tabId={}",
+        "{BFF}/tab-operating?host={}&page={}&pageSize={}&tabId={}",
+        q.host.as_deref().unwrap_or(DEFAULT_HOST),
         q.page.max(1),
         q.page_size.clamp(1, 60),
         q.tab_id
     );
-    Ok(Json(c.get_json_vc(&path, v.vc).await?))
+    Ok(Json(c.get_json_vc(&path, q.vc).await?))
 }
 
 #[derive(Deserialize)]
@@ -180,17 +182,15 @@ struct SearchQ {
     q: String,
     #[serde(default = "one")]
     page: i64,
-    #[serde(default = "d20")]
+    #[serde(default = "twenty")]
     per_page: i64,
-    /// 0 = all, 1 = movie, 2 = series, 9 = ugc/shorts
     #[serde(default)]
     r#type: i64,
-}
-fn d20() -> i64 {
-    20
+    #[serde(default)]
+    vc: Option<u32>,
 }
 
-async fn search(State(c): State<AppState>, Query(q): Query<SearchQ>, Query(v): Query<VcQ>) -> ApiResult<Json<Value>> {
+async fn search(State(c): State<AppState>, Query(q): Query<SearchQ>) -> ApiResult<Json<Value>> {
     let keyword = q.q.trim();
     if keyword.is_empty() {
         return Err(ApiError::BadRequest("q must not be empty".into()));
@@ -201,7 +201,8 @@ async fn search(State(c): State<AppState>, Query(q): Query<SearchQ>, Query(v): Q
         "keyword": keyword,
         "type": q.r#type,
     });
-    Ok(Json(c.post_json_vc(&format!("{BFF}/subject-api/search/v2"), body, v.vc).await?))
+    let path = format!("{BFF}/subject-api/search/v2");
+    Ok(Json(c.post_json_vc(&path, body, q.vc).await?))
 }
 
 #[derive(Deserialize)]
@@ -210,10 +211,11 @@ struct SuggestQ {
 }
 
 async fn suggest(State(c): State<AppState>, Query(q): Query<SuggestQ>) -> ApiResult<Json<Value>> {
-    if q.q.trim().is_empty() {
+    let keyword = q.q.trim();
+    if keyword.is_empty() {
         return Err(ApiError::BadRequest("q must not be empty".into()));
     }
-    let path = format!("{BFF}/subject-api/search-rank?keyword={}", urlencode(q.q.trim()));
+    let path = format!("{BFF}/subject-api/search-rank?keyword={}", urlencode(keyword));
     Ok(Json(c.get_json(&path).await?))
 }
 
@@ -225,7 +227,7 @@ struct RankQ {
     tab_id: Option<i64>,
     #[serde(default = "one")]
     page: i64,
-    #[serde(default = "d20")]
+    #[serde(default = "twenty")]
     per_page: i64,
 }
 
@@ -236,8 +238,8 @@ async fn rankings(State(c): State<AppState>, Query(q): Query<RankQ>) -> ApiResul
         q.page.max(1),
         q.per_page.clamp(1, 50)
     );
-    if let Some(ct) = q.category_type {
-        path.push_str(&format!("&categoryType={}", urlencode(&ct)));
+    if let Some(category) = q.category_type.as_deref() {
+        path.push_str(&format!("&categoryType={}", urlencode(category)));
     }
     Ok(Json(c.get_json(&path).await?))
 }
@@ -246,21 +248,21 @@ async fn rankings(State(c): State<AppState>, Query(q): Query<RankQ>) -> ApiResul
 struct PageQ {
     #[serde(default = "one")]
     page: i64,
-    #[serde(default = "d20")]
+    #[serde(default = "twenty")]
     per_page: i64,
 }
 
 async fn trending(State(c): State<AppState>, Query(q): Query<PageQ>) -> ApiResult<Json<Value>> {
     let body = json!({ "page": q.page.max(1), "perPage": q.per_page.clamp(1, 40) });
-    Ok(Json(c.post_json(&format!("{BFF}/subject-api/trending/v2"), body).await?))
+    let path = format!("{BFF}/subject-api/trending/v2");
+    Ok(Json(c.post_json(&path, body).await?))
 }
 
 async fn top_rec(State(c): State<AppState>, Query(q): Query<PageQ>) -> ApiResult<Json<Value>> {
     let body = json!({ "page": q.page.max(1), "perPage": q.per_page.clamp(1, 40) });
-    Ok(Json(c.post_json(&format!("{BFF}/subject-api/top-rec"), body).await?))
+    let path = format!("{BFF}/subject-api/top-rec");
+    Ok(Json(c.post_json(&path, body).await?))
 }
-
-// ---------------------------------------------------------------- filter / browse
 
 #[derive(Deserialize)]
 struct FilterQ {
@@ -269,14 +271,11 @@ struct FilterQ {
     #[serde(default)]
     subject_type: Option<i64>,
 }
-fn two() -> i64 {
-    2
-}
 
 async fn filters(State(c): State<AppState>, Query(q): Query<FilterQ>) -> ApiResult<Json<Value>> {
     let mut path = format!("{BFF}/subject-api/filter-items?tabId={}", q.tab_id);
-    if let Some(st) = q.subject_type {
-        path.push_str(&format!("&subjectType={st}"));
+    if let Some(subject_type) = q.subject_type {
+        path.push_str(&format!("&subjectType={subject_type}"));
     }
     Ok(Json(c.get_json(&path).await?))
 }
@@ -295,60 +294,64 @@ struct BrowseQ {
     sort: Option<String>,
     #[serde(default)]
     pay_type: Option<String>,
-    /// 1 = movie, 2 = series, 8 = anime
     #[serde(default = "one")]
     subject_type: i64,
     #[serde(default = "one")]
     page: i64,
-    #[serde(default = "d20")]
+    #[serde(default = "twenty")]
     per_page: i64,
+    #[serde(default)]
+    vc: Option<u32>,
 }
 
-async fn browse(State(c): State<AppState>, Query(q): Query<BrowseQ>, Query(v): Query<VcQ>) -> ApiResult<Json<Value>> {
-    // The gateway reads filter values as top-level body keys, not nested under
-    // `filterType` — a nested object is silently ignored and every call returns
-    // the unfiltered default feed.
+async fn browse(State(c): State<AppState>, Query(q): Query<BrowseQ>) -> ApiResult<Json<Value>> {
     let mut body = json!({
         "page": q.page.max(1),
         "perPage": q.per_page.clamp(1, 50),
         "subjectType": q.subject_type,
     });
-    let map = body.as_object_mut().expect("object literal");
-    let mut set = |key: &str, val: Option<String>| {
-        if let Some(v) = val {
+
+    let filter = body.as_object_mut().expect("object literal");
+    let mut put = |key: &str, value: Option<String>| {
+        if let Some(v) = value {
             if !v.is_empty() && v != "All" {
-                map.insert(key.to_string(), Value::String(v));
+                filter.insert(key.to_string(), Value::String(v));
             }
         }
     };
-    set("genre", q.genre);
-    set("country", q.country);
-    set("year", q.year);
-    set("classify", q.classify);
-    set("sort", q.sort);
-    set("payType", q.pay_type);
+    put("genre", q.genre);
+    put("country", q.country);
+    put("year", q.year);
+    put("classify", q.classify);
+    put("sort", q.sort);
+    put("payType", q.pay_type);
 
-    Ok(Json(c.post_json_vc(&format!("{BFF}/subject-api/list"), body, v.vc).await?))
+    let path = format!("{BFF}/subject-api/list");
+    Ok(Json(c.post_json_vc(&path, body, q.vc).await?))
 }
-
-// ---------------------------------------------------------------- detail
 
 async fn detail(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let id = validate_id(&id)?;
-    let path = format!("{BFF}/subject-api/get?subjectId={id}");
-    Ok(Json(c.get_json(&path).await?))
+    Ok(Json(
+        c.get_json(&format!("{BFF}/subject-api/get?subjectId={id}"))
+            .await?,
+    ))
 }
 
 async fn seasons(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let id = validate_id(&id)?;
-    let path = format!("{BFF}/subject-api/season-info?subjectId={id}");
-    Ok(Json(c.get_json(&path).await?))
+    Ok(Json(
+        c.get_json(&format!("{BFF}/subject-api/season-info?subjectId={id}"))
+            .await?,
+    ))
 }
 
 async fn dubs(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let id = validate_id(&id)?;
-    let path = format!("{BFF}/subject-api/dub-info?subjectId={id}");
-    Ok(Json(c.get_json(&path).await?))
+    Ok(Json(
+        c.get_json(&format!("{BFF}/subject-api/dub-info?subjectId={id}"))
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -359,7 +362,7 @@ struct ResourceQ {
     ep: Option<i64>,
     #[serde(default = "one")]
     page: i64,
-    #[serde(default = "d20")]
+    #[serde(default = "twenty")]
     per_page: i64,
 }
 
@@ -369,17 +372,13 @@ async fn resources(
     Query(q): Query<ResourceQ>,
 ) -> ApiResult<Json<Value>> {
     let id = validate_id(&id)?;
+    let (page, per_page) = (q.page.max(1), q.per_page.clamp(1, 50));
+
     let path = match (q.se, q.ep) {
         (Some(se), Some(ep)) => format!(
-            "{BFF}/subject-api/resource/v2?subjectId={id}&se={se}&epFrom={ep}&epTo={ep}&page={}&perPage={}",
-            q.page.max(1),
-            q.per_page.clamp(1, 50)
+            "{BFF}/subject-api/resource/v2?subjectId={id}&se={se}&epFrom={ep}&epTo={ep}&page={page}&perPage={per_page}"
         ),
-        _ => format!(
-            "{BFF}/subject-api/resource?subjectId={id}&page={}&perPage={}",
-            q.page.max(1),
-            q.per_page.clamp(1, 50)
-        ),
+        _ => format!("{BFF}/subject-api/resource?subjectId={id}&page={page}&perPage={per_page}"),
     };
     Ok(Json(c.get_json(&path).await?))
 }
@@ -394,74 +393,41 @@ struct StreamQ {
     resolution: Option<i64>,
 }
 
-/// Resolve playable streams only.
-///
-/// `GET /api/movie/{id}/stream?resolution=1080&se=&ep=`
-///
-/// Every rendition returned here plays, and each carries a ready-to-use proxy path.
-/// The vendor's decoys are filtered out rather than surfaced: `play-info` and
-/// `resource.resourceLink` hand every title the same 23-second upgrade notice living
-/// on `macdn.aoneroom.com`, so that host is excluded, as is any rendition whose
-/// runtime is under two minutes. Nothing playable means 404, not an empty list.
+#[derive(Deserialize)]
+struct CollQ {
+    #[serde(default = "one")]
+    page: i64,
+    #[serde(default = "twenty")]
+    per_page: i64,
+}
+
+#[derive(Deserialize)]
+struct CaptionQ {
+    #[serde(default)]
+    se: Option<i64>,
+    #[serde(default)]
+    ep: Option<i64>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ImageQ {
+    url: String,
+}
+
 async fn stream(
     State(c): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<StreamQ>,
 ) -> ApiResult<Json<Value>> {
     let id = validate_id(&id)?;
-    let se = q.se.unwrap_or(0);
-    let ep = q.ep.unwrap_or(0);
-
+    let (se, ep) = (q.se.unwrap_or(0), q.ep.unwrap_or(0));
     let items = real_streams(&c, &id, se, ep).await?;
 
-    let mut streams: Vec<Value> = Vec::new();
-    for item in items.as_array().into_iter().flatten() {
-        let episode_title = item.get("epTitle").and_then(Value::as_str).unwrap_or("");
-        for r in item
-            .get("resources")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(url) = r.get("url").and_then(Value::as_str) else {
-                continue;
-            };
-            let Ok(parsed) = reqwest::Url::parse(url) else {
-                continue;
-            };
-            let host = parsed.host_str().unwrap_or("");
-            // Decoy guard: the upgrade-notice clip lives on macdn and is always short.
-            if host.contains("macdn.aoneroom.com") {
-                continue;
-            }
-            if !crate::proxy::host_allowed(host) {
-                continue;
-            }
-            let duration = r.get("duration").and_then(Value::as_i64).unwrap_or(0);
-            if duration > 0 && duration < 120 {
-                continue;
-            }
-            let resolution = r
-                .get("resolutions")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-
-            streams.push(json!({
-                "resolution": resolution,
-                "codec": r.get("codecName"),
-                "format": r.get("format"),
-                "size_bytes": r.get("size"),
-                "duration_seconds": r.get("duration"),
-                "episode_title": episode_title,
-                "ugc_video_id": item.get("ugcVideoId"),
-                "url": url,
-                "proxy": crate::proxy::proxied(url),
-            }));
-        }
-    }
-
-    // Highest first, so `chosen` without a `resolution` hint is the best available.
+    let mut streams = collect_renditions(&items, true);
     streams.sort_by_key(|v| -v.get("resolution").and_then(Value::as_i64).unwrap_or(0));
     streams.dedup_by(|a, b| {
         a.get("resolution") == b.get("resolution") && a.get("url") == b.get("url")
@@ -483,8 +449,6 @@ async fn stream(
         })
         .unwrap_or_else(|| streams[0].clone());
 
-    // Top-level `url`/`proxy` mirror the chosen rendition so a client can read one
-    // field pair and play; `streams` lists the alternatives, all playable.
     Ok(Json(json!({
         "ok": true,
         "subject_id": id,
@@ -494,166 +458,46 @@ async fn stream(
         "resolution": chosen.get("resolution"),
         "url": chosen.get("url"),
         "proxy": chosen.get("proxy"),
-        "player": format!("/player/{id}?res={}", chosen.get("resolution").and_then(Value::as_i64).unwrap_or(0)),
+        "player": format!(
+            "/player/{id}?res={}",
+            chosen.get("resolution").and_then(Value::as_i64).unwrap_or(0)
+        ),
         "count": streams.len(),
         "streams": streams,
         "note": "signed urls carry ?t=<epoch> and expire in about an hour; `proxy` re-mints on every request"
     })))
 }
 
-/// Real playable renditions via the app's own download route.
-///
-/// `ugc/video/first-by-subject` maps a `subjectId` to the UGC video that carries
-/// it; `ugc/video/download` then returns signed `bcdn.hakunaymatata.com` MP4s with
-/// true sizes and runtimes. For series the first-by-subject result is one episode
-/// inside a collection, so `ugc/collection/download-list` is paged to the wanted
-/// episode. Signed URLs carry a `t=` epoch and expire in about an hour.
-async fn real_streams(c: &ApiClient, id: &str, se: i64, ep: i64) -> ApiResult<Value> {
-    let first_path = format!("{BFF}/ugc/video/first-by-subject?subjectId={id}");
-    // A subject the UGC layer does not know answers `400 PARAMS_ERROR empty ugcVideoId`.
-    // That is a missing title, not a broken upstream, so surface it as 404.
-    let first = match c.get_json(&first_path).await {
-        Ok(v) => v,
-        // `400 PARAMS_ERROR empty ugcVideoId` arrives as an upstream HTTP 400.
-        // That is a missing title, not a broken gateway, so surface it as 404.
-        Err(ApiError::Upstream { body, .. }) if body.contains("ugcVideoId") => {
-            return Err(ApiError::NotFound(format!(
-                "subject {id} has no playable source"
-            )))
-        }
-        Err(ApiError::Gateway(msg)) if msg.contains("ugcVideoId") => {
-            return Err(ApiError::NotFound(format!(
-                "subject {id} has no playable source"
-            )))
-        }
-        Err(e) => return Err(e),
-    };
-    let data = first.get("data").cloned().unwrap_or_else(|| json!({}));
-    // An unknown subject answers `200` with `ugcVideoId: "0"` and an empty title —
-    // the real 400 only fires on the *next* call. Catch the sentinel here.
-    let ugc_id = data
-        .get("ugcVideoId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && *s != "0")
-        .ok_or_else(|| ApiError::NotFound(format!("subject {id} has no playable source")))?;
-
-    // Series: walk the collection until the requested season/episode shows up.
-    let collection = data.get("belongToCollection").filter(|v| !v.is_null());
-    let want_ep = ep.max(1);
-    if let Some(coll) = collection {
-        if se > 0 && want_ep > 0 {
-            if let Some(cid) = coll.get("collectionId").and_then(Value::as_str) {
-                for page in 1..=8 {
-                    let list_path = format!(
-                        "{BFF}/ugc/collection/download-list?collectionId={cid}&page={page}&perPage=20"
-                    );
-                    let listed = c.get_json(&list_path).await?;
-                    if let Some(items) = listed.pointer("/data/items").and_then(Value::as_array) {
-                        for item in items {
-                            let title = item.get("epTitle").and_then(Value::as_str).unwrap_or("");
-                            if ep_matches(title, se, want_ep) {
-                                return Ok(json!([item.clone()]));
-                            }
-                        }
-                    }
-                    let more = listed
-                        .pointer("/data/pager/hasMore")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if !more {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let dl_path = format!("{BFF}/ugc/video/download?ugcVideoId={ugc_id}");
-    let dl = c.get_json(&dl_path).await?;
-    let items = dl.pointer("/data/items").cloned().unwrap_or_else(|| json!([]));
-
-    // Fall back to the first episode of the collection when the exact one is missing.
-    if items.as_array().map(|a| a.is_empty()).unwrap_or(true) {
-        if let Some(cid) = collection.and_then(|c| c.get("collectionId")).and_then(Value::as_str) {
-            let list_path = format!("{BFF}/ugc/collection/download-list?collectionId={cid}&page=1&perPage=1");
-            if let Ok(listed) = c.get_json(&list_path).await {
-                if let Some(first_item) = listed.pointer("/data/items/0") {
-                    return Ok(json!([first_item.clone()]));
-                }
-            }
-        }
-    }
-    Ok(items)
-}
-
-/// `epTitle` is formatted like `S1EP1`, `S2EP13`, sometimes with a suffix.
-pub fn ep_matches(title: &str, se: i64, ep: i64) -> bool {
-    let upper = title.to_uppercase();
-    let needle = format!("S{se}EP{ep}");
-    if upper.contains(&needle) {
-        return true;
-    }
-    // Tolerate `S01EP01` zero-padding.
-    let padded = format!("S{:02}EP{:02}", se, ep);
-    upper.contains(&padded)
-}
-
-/// Direct signed CDN urls for a title/episode — no play-info detour.
 async fn download(
     State(c): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<StreamQ>,
 ) -> ApiResult<Json<Value>> {
     let id = validate_id(&id)?;
-    let se = q.se.unwrap_or(0);
-    let ep = q.ep.unwrap_or(0);
+    let (se, ep) = (q.se.unwrap_or(0), q.ep.unwrap_or(0));
     let items = real_streams(&c, &id, se, ep).await?;
 
-    let mut out: Vec<Value> = Vec::new();
-    for item in items.as_array().into_iter().flatten() {
-        for r in item.get("resources").and_then(Value::as_array).into_iter().flatten() {
-            out.push(json!({
-                "resolution": r.get("resolutions").and_then(Value::as_str)
-                    .and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
-                "codec": r.get("codecName"),
-                "format": r.get("format"),
-                "size_bytes": r.get("size"),
-                "duration_seconds": r.get("duration"),
-                "url": r.get("url"),
-                "episode_title": item.get("epTitle"),
-                "ugc_video_id": item.get("ugcVideoId"),
-            }));
-        }
-    }
-    out.sort_by_key(|v| -v.get("resolution").and_then(Value::as_i64).unwrap_or(0));
+    let mut streams = collect_renditions(&items, false);
+    streams.sort_by_key(|v| -v.get("resolution").and_then(Value::as_i64).unwrap_or(0));
 
     Ok(Json(json!({
         "ok": true,
         "subject_id": id,
         "season": se,
         "episode": ep,
-        "count": out.len(),
-        "streams": out,
+        "count": streams.len(),
+        "streams": streams,
         "note": "signed urls carry ?t=<epoch> and expire in about an hour; re-request to refresh"
     })))
 }
 
-#[derive(Deserialize)]
-struct CollQ {
-    #[serde(default = "one")]
-    page: i64,
-    #[serde(default = "d20")]
-    per_page: i64,
-}
-
-/// Every downloadable episode of a UGC collection, one page at a time.
 async fn collection_episodes(
     State(c): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<CollQ>,
 ) -> ApiResult<Json<Value>> {
     let cid = id.trim();
-    if !cid.chars().all(|ch| ch.is_ascii_digit()) || cid.len() < 10 {
+    if cid.len() < 10 || !cid.chars().all(|c| c.is_ascii_digit()) {
         return Err(ApiError::BadRequest("collectionId must be numeric".into()));
     }
     let path = format!(
@@ -664,30 +508,13 @@ async fn collection_episodes(
     Ok(Json(c.get_json(&path).await?))
 }
 
-#[derive(Deserialize)]
-struct CaptionQ {
-    #[serde(default)]
-    se: Option<i64>,
-    #[serde(default)]
-    ep: Option<i64>,
-    /// `srt` (default) returns the original SubRip, `vtt` converts for `<track>`.
-    #[serde(default)]
-    format: Option<String>,
-    /// When set, stream that language's file instead of listing.
-    #[serde(default)]
-    lang: Option<String>,
-}
-
-/// `GET /api/movie/{id}/subtitles?se=1&ep=5` — list available caption tracks.
-/// `GET /api/movie/{id}/subtitles?se=1&ep=5&lang=en&format=vtt` — the file itself.
 async fn subtitles(
     State(c): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<CaptionQ>,
 ) -> ApiResult<Response> {
     let id = validate_id(&id)?;
-    let se = q.se.unwrap_or(0);
-    let ep = q.ep.unwrap_or(0);
+    let (se, ep) = (q.se.unwrap_or(0), q.ep.unwrap_or(0));
     let tracks = c.captions(&id, se, ep).await?;
 
     let Some(lang) = q.lang.filter(|l| !l.trim().is_empty()) else {
@@ -703,31 +530,19 @@ async fn subtitles(
         .into_response());
     };
 
-    let want = lang.to_ascii_lowercase();
+    let wanted = lang.to_ascii_lowercase();
     let track = tracks
         .iter()
-        .find(|t| {
-            t.get("lan")
-                .and_then(Value::as_str)
-                .map(|l| l.eq_ignore_ascii_case(&want))
-                .unwrap_or(false)
-        })
-        .or_else(|| {
-            tracks.iter().find(|t| {
-                t.get("lan_name")
-                    .and_then(Value::as_str)
-                    .map(|l| l.eq_ignore_ascii_case(&want))
-                    .unwrap_or(false)
-            })
-        })
+        .find(|t| matches_field(t, "lan", &wanted))
+        .or_else(|| tracks.iter().find(|t| matches_field(t, "lan_name", &wanted)))
         .ok_or_else(|| {
-            let have: Vec<&str> = tracks
+            let available: Vec<&str> = tracks
                 .iter()
                 .filter_map(|t| t.get("lan").and_then(Value::as_str))
                 .collect();
             ApiError::NotFound(format!(
                 "no caption track {lang:?}; available: {}",
-                have.join(", ")
+                available.join(", ")
             ))
         })?;
 
@@ -740,27 +555,217 @@ async fn subtitles(
     let as_vtt = q
         .format
         .as_deref()
-        .map(|f| f.eq_ignore_ascii_case("vtt"))
-        .unwrap_or(false);
+        .is_some_and(|f| f.eq_ignore_ascii_case("vtt"));
+
     if as_vtt {
-        crate::proxy::subtitle(State(c), Query(crate::proxy::ProxyQ { url })).await
-    } else {
-        // Hand back the raw SubRip bytes with a type a player will accept.
-        let body = c.get_bytes(&url).await?;
-        Ok((
-            [(header::CONTENT_TYPE, "application/x-subrip; charset=utf-8")],
-            body,
+        return crate::proxy::subtitle(State(c), Query(crate::proxy::ProxyQ { url })).await;
+    }
+
+    Ok((
+        [(header::CONTENT_TYPE, SUBRIP)],
+        c.get_bytes(&url).await?,
+    )
+        .into_response())
+}
+
+async fn image_proxy(Query(q): Query<ImageQ>) -> Response {
+    match reqwest::Url::parse(&q.url) {
+        Ok(u) if u.scheme() == "https" && host_is_aoneroom(&u) => {
+            Redirect::temporary(&q.url).into_response()
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            "only https://*.aoneroom.com images are proxied",
         )
-            .into_response())
+            .into_response(),
     }
 }
 
-// ---------------------------------------------------------------- helpers
+fn host_is_aoneroom(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .is_some_and(|h| h == "aoneroom.com" || h.ends_with(".aoneroom.com"))
+}
+
+fn matches_field(track: &Value, field: &str, wanted: &str) -> bool {
+    track
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.eq_ignore_ascii_case(wanted))
+}
+
+async fn real_streams(c: &ApiClient, id: &str, se: i64, ep: i64) -> ApiResult<Value> {
+    let first = c
+        .get_json(&format!("{BFF}/ugc/video/first-by-subject?subjectId={id}"))
+        .await
+        .map_err(|e| match e {
+            ApiError::Upstream { body, .. } if body.contains("ugcVideoId") => {
+                ApiError::NotFound(format!("subject {id} has no playable source"))
+            }
+            ApiError::Gateway(msg) if msg.contains("ugcVideoId") => {
+                ApiError::NotFound(format!("subject {id} has no playable source"))
+            }
+            other => other,
+        })?;
+
+    let data = first.get("data").cloned().unwrap_or_else(|| json!({}));
+    let ugc_id = data
+        .get("ugcVideoId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .ok_or_else(|| ApiError::NotFound(format!("subject {id} has no playable source")))?;
+
+    let collection = data
+        .get("belongToCollection")
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.get("collectionId"))
+        .and_then(Value::as_str);
+
+    if se > 0 && ep > 0 {
+        if let Some(cid) = collection {
+            if let Some(item) = find_episode(c, cid, se, ep.max(1)).await? {
+                return Ok(json!([item]));
+            }
+        }
+    }
+
+    let download = c
+        .get_json(&format!("{BFF}/ugc/video/download?ugcVideoId={ugc_id}"))
+        .await?;
+    let items = download
+        .pointer("/data/items")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    if items.as_array().is_some_and(|a| a.is_empty()) {
+        if let Some(cid) = collection {
+            if let Some(item) = first_episode(c, cid).await? {
+                return Ok(json!([item]));
+            }
+        }
+    }
+
+    Ok(items)
+}
+
+async fn find_episode(
+    c: &ApiClient,
+    cid: &str,
+    se: i64,
+    ep: i64,
+) -> ApiResult<Option<Value>> {
+    for page in 1..=8 {
+        let listed = c
+            .get_json(&format!(
+                "{BFF}/ugc/collection/download-list?collectionId={cid}&page={page}&perPage=20"
+            ))
+            .await?;
+
+        if let Some(items) = listed.pointer("/data/items").and_then(Value::as_array) {
+            for item in items {
+                let title = item.get("epTitle").and_then(Value::as_str).unwrap_or("");
+                if ep_matches(title, se, ep) {
+                    return Ok(Some(item.clone()));
+                }
+            }
+        }
+
+        let more = listed
+            .pointer("/data/pager/hasMore")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !more {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+async fn first_episode(c: &ApiClient, cid: &str) -> ApiResult<Option<Value>> {
+    let listed = c
+        .get_json(&format!(
+            "{BFF}/ugc/collection/download-list?collectionId={cid}&page=1&perPage=1"
+        ))
+        .await?;
+    Ok(listed.pointer("/data/items/0").cloned())
+}
+
+fn collect_renditions(items: &Value, with_proxy: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+
+    for item in items.as_array().into_iter().flatten() {
+        let episode_title = item.get("epTitle").and_then(Value::as_str).unwrap_or("");
+        let ugc_video_id = item.get("ugcVideoId").cloned();
+
+        for resource in item
+            .get("resources")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(url) = resource.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+
+            if with_proxy && !is_playable(url, resource) {
+                continue;
+            }
+
+            let resolution = resource
+                .get("resolutions")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+
+            let mut entry = json!({
+                "resolution": resolution,
+                "codec": resource.get("codecName"),
+                "format": resource.get("format"),
+                "size_bytes": resource.get("size"),
+                "duration_seconds": resource.get("duration"),
+                "episode_title": episode_title,
+                "ugc_video_id": ugc_video_id,
+                "url": url,
+            });
+
+            if with_proxy {
+                entry
+                    .as_object_mut()
+                    .expect("object literal")
+                    .insert("proxy".into(), json!(crate::proxy::proxied(url)));
+            }
+
+            out.push(entry);
+        }
+    }
+
+    out
+}
+
+fn is_playable(url: &str, resource: &Value) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("");
+
+    if host.contains("macdn.aoneroom.com") || !crate::proxy::host_allowed(host) {
+        return false;
+    }
+
+    match resource.get("duration").and_then(Value::as_i64) {
+        Some(duration) if duration > 0 && duration < 120 => false,
+        _ => true,
+    }
+}
+
+pub fn ep_matches(title: &str, se: i64, ep: i64) -> bool {
+    let upper = title.to_uppercase();
+    upper.contains(&format!("S{se}EP{ep}")) || upper.contains(&format!("S{se:02}EP{ep:02}"))
+}
 
 pub fn validate_id(raw: &str) -> ApiResult<String> {
     let id = raw.trim();
-    let ok = (10..=21).contains(&id.len()) && id.chars().all(|c| c.is_ascii_digit());
-    if ok {
+    let valid = (10..=21).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+    if valid {
         Ok(id.to_string())
     } else {
         Err(ApiError::BadRequest(format!(
@@ -769,31 +774,16 @@ pub fn validate_id(raw: &str) -> ApiResult<String> {
     }
 }
 
-fn urlencode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
+fn urlencode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    for byte in value.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
+                out.push(byte as char)
             }
-            b' ' => "+".to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-#[derive(Deserialize)]
-struct ImageQ {
-    url: String,
-}
-
-/// Cover images live on `pbcdn.aoneroom.com`, which sends no CORS headers; a 307
-/// keeps the browser on our origin for the request while the bytes still come
-/// from the CDN.
-async fn image_proxy(Query(q): Query<ImageQ>) -> Response {
-    match reqwest::Url::parse(&q.url) {
-        Ok(u) if u.scheme() == "https" && u.host_str().map(|h| h.ends_with("aoneroom.com")).unwrap_or(false) => {
-            Redirect::temporary(&q.url).into_response()
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
-        _ => (StatusCode::BAD_REQUEST, "only https://*.aoneroom.com images are proxied").into_response(),
     }
+    out
 }

@@ -1,20 +1,31 @@
-//! Browser player for the proxied stream.
-//!
-//! The point of this page is that the `<video>` element only ever talks to this
-//! origin: `/api/stream/{id}` re-mints the signed CDN url per request and streams
-//! the bytes, so the CDN never sees the viewer's IP and the signature never
-//! reaches the client. No HLS library is needed because every rendition the UGC
-//! route returns is a progressive MP4.
-
 use axum::{
     extract::{Path, Query, State},
     http::header,
     response::{Html, IntoResponse, Response},
 };
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::error::ApiResult;
-use crate::routes::AppState;
+use crate::routes::{validate_id, AppState, BFF};
+
+const STYLE: &str = "\
+:root{color-scheme:dark}\
+*{box-sizing:border-box}\
+body{margin:0;background:#0b0b0d;color:#e8e8ea;font:15px/1.5 -apple-system,Segoe UI,Roboto,sans-serif}\
+header{padding:14px 18px;border-bottom:1px solid #1e1e22;display:flex;gap:14px;align-items:center;flex-wrap:wrap}\
+h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.2px}\
+.meta{color:#8a8a93;font-size:12px;text-transform:uppercase;letter-spacing:.6px}\
+.chips{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap}\
+.chip{padding:5px 11px;border:1px solid #2a2a30;border-radius:999px;color:#9a9aa4;text-decoration:none;font-size:12px}\
+.chip.on{background:#1f6feb;border-color:#1f6feb;color:#fff}\
+.chip.off{border-style:dashed;color:#5a5a64;cursor:default}\
+.chip:hover{border-color:#3a3a44;color:#e8e8ea}\
+main{padding:18px}\
+video{width:100%;max-height:calc(100vh - 150px);background:#000;border-radius:10px;outline:none}\
+.foot{margin-top:10px;color:#6c6c76;font-size:12px;display:flex;gap:16px;flex-wrap:wrap}\
+code{background:#17171b;padding:2px 6px;border-radius:4px;font-size:11px;color:#9ecbff}\
+a{color:#6ea8fe}";
 
 #[derive(Deserialize)]
 pub struct PlayerQ {
@@ -28,11 +39,9 @@ pub struct PlayerQ {
     title: Option<String>,
 }
 
-/// Escape everything interpolated into the HTML shell. Titles come from the
-/// upstream API and can contain quotes, angle brackets, and emoji.
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+fn esc(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -45,141 +54,120 @@ fn esc(s: &str) -> String {
     out
 }
 
+fn resolutions(stream: &Value) -> Vec<i64> {
+    let mut list: Vec<i64> = stream
+        .pointer("/data/items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|item| {
+            item.get("resources")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|r| {
+            r.get("resolutions")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<i64>().ok())
+        })
+        .collect();
+    list.sort_unstable();
+    list.dedup();
+    list
+}
+
 pub async fn page(
     State(c): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<PlayerQ>,
 ) -> ApiResult<Response> {
-    let id = crate::routes::validate_id(&id)?;
-    let se = q.se.unwrap_or(0);
-    let ep = q.ep.unwrap_or(0);
+    let id = validate_id(&id)?;
+    let (se, ep) = (q.se.unwrap_or(0), q.ep.unwrap_or(0));
 
-    // Metadata is best-effort: a player that still works with an empty title beats
-    // a 502 because the metadata call blipped.
-    let title = match q.title {
-        Some(t) if !t.trim().is_empty() => t,
-        _ => c
-            .get_json(&format!(
-                "{}/subject-api/get?subjectId={id}",
-                crate::routes::BFF
-            ))
+    let title = match q.title.filter(|t| !t.trim().is_empty()) {
+        Some(t) => t,
+        None => c
+            .get_json(&format!("{BFF}/subject-api/get?subjectId={id}"))
             .await
             .ok()
-            .and_then(|v| v.pointer("/data/title").and_then(|t| t.as_str()).map(str::to_string))
+            .and_then(|v| {
+                v.pointer("/data/title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| format!("Subject {id}")),
     };
 
-    // Ask what renditions exist so the switcher is real, not guessed.
-    let mut res_list: Vec<i64> = Vec::new();
-    if let Ok(stream) = c
-        .get_json(&format!(
-            "{}/ugc/video/first-by-subject?subjectId={id}",
-            crate::routes::BFF
-        ))
+    let available = match c
+        .get_json(&format!("{BFF}/ugc/video/first-by-subject?subjectId={id}"))
         .await
     {
-        if let Some(ugc) = stream
-            .pointer("/data/ugcVideoId")
-            .and_then(|v| v.as_str())
-        {
-            if let Ok(dl) = c
-                .get_json(&format!(
-                    "{}/ugc/video/download?ugcVideoId={ugc}",
-                    crate::routes::BFF
-                ))
+        Ok(first) => match first.pointer("/data/ugcVideoId").and_then(Value::as_str) {
+            Some(ugc) => c
+                .get_json(&format!("{BFF}/ugc/video/download?ugcVideoId={ugc}"))
                 .await
-            {
-                for item in dl
-                    .pointer("/data/items")
-                    .and_then(|v| v.as_array())
-                    .into_iter()
-                    .flatten()
-                {
-                    for r in item
-                        .get("resources")
-                        .and_then(|v| v.as_array())
-                        .into_iter()
-                        .flatten()
-                    {
-                        if let Some(res) = r
-                            .get("resolutions")
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| s.parse::<i64>().ok())
-                        {
-                            if !res_list.contains(&res) {
-                                res_list.push(res);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    res_list.sort_unstable();
-    res_list.dedup();
+                .map(|dl| resolutions(&dl))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
 
-    let active = q.res.or_else(|| res_list.last().copied()).unwrap_or(1080);
-    let base = format!("/api/stream/{id}");
-    let query_suffix = if se > 0 || ep > 0 {
+    let active = q.res.or_else(|| available.last().copied()).unwrap_or(1080);
+    let suffix = if se > 0 || ep > 0 {
         format!("&se={se}&ep={ep}")
     } else {
         String::new()
     };
-    let src = format!("{base}?res={active}{query_suffix}");
+    let source = format!("/api/stream/{id}?res={active}{suffix}");
 
-    let chips: String = if res_list.is_empty() {
+    let chips = if available.is_empty() {
         String::from("<span class=\"chip on\">auto</span>")
     } else {
-        res_list
+        available
             .iter()
             .map(|r| {
-                let on = if *r == active { " on" } else { "" };
-                format!(
-                    "<a class=\"chip{on}\" href=\"{base}?res={r}{suffix}\">{r}p</a>",
-                    base = base,
-                    r = r,
-                    suffix = query_suffix
-                )
+                let state = if *r == active { " on" } else { "" };
+                format!("<a class=\"chip{state}\" href=\"/player/{id}?res={r}{suffix}\">{r}p</a>")
             })
             .collect::<Vec<_>>()
             .join("")
     };
 
-    let ep_note = if se > 0 || ep > 0 {
-        format!("S{se}E{ep}")
-    } else {
-        "film".to_string()
-    };
-
-    // Real caption tracks, so the switcher and the <track> tags are honest. A series
-    // with no captions simply renders no tracks — no fake menu.
     let captions = c.captions(&id, se, ep).await.unwrap_or_default();
-    let tracks_html: String = captions
+
+    let tracks = captions
         .iter()
         .filter_map(|t| {
-            let lan = t.get("lan").and_then(|v| v.as_str())?;
-            let name = t.get("lan_name").and_then(|v| v.as_str()).unwrap_or(lan);
-            let src = t.get("proxied").and_then(|v| v.as_str())?;
+            let lan = t.get("lan").and_then(Value::as_str)?;
+            let name = t.get("lan_name").and_then(Value::as_str).unwrap_or(lan);
+            let src = t.get("proxied").and_then(Value::as_str)?;
             let default = if lan == "en" { " default" } else { "" };
             Some(format!(
-                "<track kind=\"subtitles\" src=\"{src}\" srclang=\"{lan}\" label=\"{name}\"{default}>",
-                src = esc(src),
-                lan = esc(lan),
-                name = esc(name),
-                default = default
+                "<track kind=\"subtitles\" src=\"{}\" srclang=\"{}\" label=\"{}\"{}>",
+                esc(src),
+                esc(lan),
+                esc(name),
+                default
             ))
         })
         .collect::<Vec<_>>()
         .join("\n    ");
-    let sub_badge = if captions.is_empty() {
+
+    let subtitle_chip = if captions.is_empty() {
         String::from("<span class=\"chip off\">no subs</span>")
     } else {
         format!(
-            "<a class=\"chip\" href=\"/api/movie/{id}/subtitles{suffix}\" target=\"_blank\">{n} subs</a>",
-            id = esc(&id),
-            suffix = esc(&query_suffix),
-            n = captions.len()
+            "<a class=\"chip\" href=\"/api/movie/{id}/subtitles{suffix}\" target=\"_blank\">{} subs</a>",
+            captions.len()
         )
+    };
+
+    let episode_note = if se > 0 || ep > 0 {
+        format!("S{se}E{ep}")
+    } else {
+        String::from("film")
     };
 
     let html = format!(
@@ -188,62 +176,45 @@ pub async fn page(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} — player</title>
-<style>
-:root{{color-scheme:dark}}
-*{{box-sizing:border-box}}
-body{{margin:0;background:#0b0b0d;color:#e8e8ea;font:15px/1.5 -apple-system,Segoe UI,Roboto,sans-serif}}
-header{{padding:14px 18px;border-bottom:1px solid #1e1e22;display:flex;gap:14px;align-items:center;flex-wrap:wrap}}
-h1{{font-size:16px;margin:0;font-weight:600;letter-spacing:.2px}}
-.meta{{color:#8a8a93;font-size:12px;text-transform:uppercase;letter-spacing:.6px}}
-.chips{{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap}}
-.chip{{padding:5px 11px;border:1px solid #2a2a30;border-radius:999px;color:#9a9aa4;text-decoration:none;font-size:12px}}
-.chip.on{{background:#1f6feb;border-color:#1f6feb;color:#fff}}
-.chip.off{{border-style:dashed;color:#5a5a64;cursor:default}}
-.chip:hover{{border-color:#3a3a44;color:#e8e8ea}}
-main{{padding:18px}}
-video{{width:100%;max-height:calc(100vh - 150px);background:#000;border-radius:10px;outline:none}}
-.foot{{margin-top:10px;color:#6c6c76;font-size:12px;display:flex;gap:16px;flex-wrap:wrap}}
-code{{background:#17171b;padding:2px 6px;border-radius:4px;font-size:11px;color:#9ecbff}}
-a{{color:#6ea8fe}}
-</style>
+<style>{style}</style>
 </head><body>
 <header>
   <div>
     <h1>{title}</h1>
-    <div class="meta">{ep_note} · id {id}</div>
+    <div class="meta">{episode_note} · id {id}</div>
   </div>
-  <nav class="chips">{chips}{sub_badge}</nav>
+  <nav class="chips">{chips}{subtitle_chip}</nav>
 </header>
 <main>
-  <video id="v" controls autoplay playsinline preload="metadata" src="{src}" crossorigin="anonymous">
-    {tracks_html}
+  <video id="v" controls autoplay playsinline preload="metadata" src="{source}" crossorigin="anonymous">
+    {tracks}
   </video>
   <div class="foot">
-    <span>src <code>{src}</code></span>
+    <span>src <code>{source}</code></span>
     <span>bytes via <code>/api/stream/{id}</code> — CDN signature stays server-side</span>
-    <a href="{src}" download>download</a>
-    <a href="/api/stream/{id}/url?res={active}{query_suffix}" target="_blank">raw url</a>
+    <a href="{source}" download>download</a>
+    <a href="/api/stream/{id}/url?res={active}{suffix}" target="_blank">raw url</a>
   </div>
 </main>
 <script>
-const v = document.getElementById('v');
-v.addEventListener('error', () => {{
-  const e = v.error;
+document.getElementById('v').addEventListener('error', function () {{
+  var code = this.error ? this.error.code : '?';
   document.querySelector('.foot').insertAdjacentHTML('afterbegin',
-    '<span style="color:#ff6b6b">player error code ' + (e ? e.code : '?') +
+    '<span style="color:#ff6b6b">player error code ' + code +
     ' — re-request the page; signed urls expire hourly</span>');
 }});
 </script>
 </body></html>"#,
         title = esc(&title),
+        style = STYLE,
         id = esc(&id),
-        ep_note = esc(&ep_note),
+        episode_note = esc(&episode_note),
         chips = chips,
-        sub_badge = sub_badge,
-        tracks_html = tracks_html,
-        src = esc(&src),
+        subtitle_chip = subtitle_chip,
+        tracks = tracks,
+        source = esc(&source),
         active = active,
-        query_suffix = esc(&query_suffix),
+        suffix = esc(&suffix),
     );
 
     Ok((
@@ -253,10 +224,8 @@ v.addEventListener('error', () => {{
         .into_response())
 }
 
-/// Landing page: paste an id, get a player. Also lists the proxy routes so the
-/// surface is discoverable without reading the README.
 pub async fn index() -> Response {
-    let html = r#"<!doctype html>
+    const PAGE: &str = r#"<!doctype html>
 <html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>moviebox player</title>
@@ -278,9 +247,7 @@ button:hover{background:#2d7bf4}
 code{background:#0b0b0d;padding:2px 5px;border-radius:4px;font-size:11px;color:#9ecbff}
 ul{margin:16px 0 0;padding:0;list-style:none;font-size:12px;color:#6c6c76;line-height:1.9}
 </style></head><body>
-<form class="card" onsubmit="event.preventDefault();const f=this;const id=f.id.value.trim();
-  const se=f.se.value||0, ep=f.ep.value||0, res=f.res.value;
-  location.href='/player/'+encodeURIComponent(id)+'?res='+res+(se>0||ep>0?'&se='+se+'&ep='+ep:'');">
+<form class="card" id="f">
   <h1>moviebox player</h1>
   <p>Stream diputar lewat server ini — IP penonton tidak pernah menyentuh CDN.</p>
   <label>subject id</label>
@@ -296,9 +263,27 @@ ul{margin:16px 0 0;padding:0;list-style:none;font-size:12px;color:#6c6c76;line-h
   <ul>
     <li><code>/api/stream/{id}?res=1080</code> — bytes, Range-aware</li>
     <li><code>/api/stream/{id}/url</code> — signed url + proxy path</li>
-    <li><code>/api/movie/{id}/stream</code> — metadata + renditions</li>
+    <li><code>/api/movie/{id}/stream</code> — playable renditions + proxy</li>
+    <li><code>/api/movie/{id}/subtitles</code> — caption tracks</li>
     <li><code>/api/egress</code> — IP keluar kedua pool</li>
   </ul>
-</form></body></html>"#;
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], Html(html.to_string())).into_response()
+</form>
+<script>
+document.getElementById('f').addEventListener('submit', function (event) {
+  event.preventDefault();
+  var data = new FormData(this);
+  var se = data.get('se') || 0;
+  var ep = data.get('ep') || 0;
+  var url = '/player/' + encodeURIComponent(data.get('id').trim()) + '?res=' + data.get('res');
+  if (se > 0 || ep > 0) url += '&se=' + se + '&ep=' + ep;
+  location.href = url;
+});
+</script>
+</body></html>"#;
+
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        Html(PAGE.to_string()),
+    )
+        .into_response()
 }

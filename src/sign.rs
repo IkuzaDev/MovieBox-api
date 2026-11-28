@@ -1,36 +1,39 @@
-//! Request signing for the MovieBox BFF gateway.
-//!
-//! Recovered from `classes.dex` (`GatewayInterceptor`) and confirmed against the
-//! live gateway: a request is authentic if `x-tr-signature` is
-//! `HMAC-MD5(key, canonical)` base64'd and prefixed with `<ts>|2|`, where the
-//! canonical string is seven newline-joined fields:
-//!
-//! ```text
-//! METHOD\nAccept\nContent-Type\nContent-Length\nTIMESTAMP\nBODY_MD5\n/path?sorted_query
-//! ```
-//!
-//! The HMAC key is the raw bytes of the base64 constant shipped in the APK
-//! (`GATEWAY_SECRET_B64`), *not* the ASCII of the constant itself — decoding it
-//! is the difference between 200 and 407 "Signature invalid".
+use std::sync::OnceLock;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use url::Url;
+
 pub const GATEWAY_SECRET_B64: &str = "76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O";
 pub const SIGNATURE_BODY_MAX_BYTES: usize = 102_400;
 
 type HmacMd5 = Hmac<Md5>;
 
-#[derive(Debug, Clone)]
+static GATEWAY_KEY: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn gateway_key() -> &'static [u8] {
+    GATEWAY_KEY.get_or_init(|| {
+        STANDARD
+            .decode(GATEWAY_SECRET_B64)
+            .expect("gateway secret is valid base64")
+    })
+}
+
 pub struct SignedHeaders {
     pub x_client_token: String,
     pub x_tr_signature: String,
 }
 
 pub fn md5_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Md5::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = String::with_capacity(32);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 pub fn client_token(timestamp_ms: u64) -> String {
@@ -44,12 +47,17 @@ fn sorted_query(url: &Url) -> String {
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
+    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::new();
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
 }
 
 pub fn canonical_string(
@@ -82,16 +90,23 @@ pub fn canonical_string(
         _ => (String::new(), String::new()),
     };
 
-    format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        method.to_uppercase(),
-        accept,
-        content_type,
-        body_len,
-        timestamp_ms,
-        body_hash,
-        resource
-    )
+    let mut canonical = String::with_capacity(
+        method.len() + accept.len() + content_type.len() + body_len.len() + 20 + body_hash.len() + resource.len() + 6,
+    );
+    canonical.push_str(&method.to_uppercase());
+    canonical.push('\n');
+    canonical.push_str(accept);
+    canonical.push('\n');
+    canonical.push_str(content_type);
+    canonical.push('\n');
+    canonical.push_str(&body_len);
+    canonical.push('\n');
+    canonical.push_str(&timestamp_ms.to_string());
+    canonical.push('\n');
+    canonical.push_str(&body_hash);
+    canonical.push('\n');
+    canonical.push_str(&resource);
+    canonical
 }
 
 pub fn sign(
@@ -103,10 +118,7 @@ pub fn sign(
     content_type: &str,
 ) -> SignedHeaders {
     let canonical = canonical_string(method, accept, content_type, url, body, timestamp_ms);
-    let key = STANDARD
-        .decode(GATEWAY_SECRET_B64)
-        .expect("gateway secret is valid base64");
-    let mut mac = HmacMd5::new_from_slice(&key).expect("hmac accepts any key length");
+    let mut mac = HmacMd5::new_from_slice(gateway_key()).expect("hmac accepts any key length");
     mac.update(canonical.as_bytes());
     let sig = STANDARD.encode(mac.finalize().into_bytes());
 
